@@ -482,6 +482,18 @@
   .otp-inputs { gap: 0.4rem; }
 }
 
+/* Native dialog keeps keyboard focus inside the inactivity notice. */
+.session-expired-dialog {
+  width: calc(100% - 2.5rem);
+  padding: 0;
+  color: var(--text-body);
+}
+.session-expired-dialog:not([open]) { display: none; }
+.session-expired-dialog::backdrop {
+  background: rgba(16, 24, 40, 0.55);
+  backdrop-filter: blur(3px);
+}
+
 /* Turnstile verification ------------------------------------------------- */
 .captcha-field { min-width: 0; }
 .captcha-label { color: var(--text-strong); font-weight: 600; }

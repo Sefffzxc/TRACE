@@ -1,22 +1,29 @@
 /* Real application, synthetic API, and a controlled browser clock.
    Run from the repository: node frontend/tests/session-timeout-browser.cjs */
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { chromium } = require('../../audit/runtime/node_modules/playwright');
 const frontend = path.resolve(__dirname, '..');
+const screenshotDirectory = path.resolve(frontend, '../.tmp');
 const initialTime = new Date('2026-12-08T04:00:00Z');
 const profile = { id: 'synthetic-operator', role: 'super_admin', first_name: 'Synthetic',
   last_name: 'Operator', email: 'operator@example.com', requires_password_change: false };
 let bundle;
+let styles;
+let idleTimeoutMs;
 const server = http.createServer((req, res) => {
   if (req.url === '/bundle.js') {
     res.setHeader('Content-Type', 'text/javascript');
     res.end(bundle);
+  } else if (req.url === '/styles.css') {
+    res.setHeader('Content-Type', 'text/css');
+    res.end(styles);
   } else {
     res.setHeader('Content-Type', 'text/html');
-    res.end('<!doctype html><div id="root"></div><script type="module" src="/bundle.js"></script>');
+    res.end('<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/styles.css"><div id="root"></div><script type="module" src="/bundle.js"></script>');
   }
 });
 
@@ -77,12 +84,15 @@ async function signedOut(page) {
     throw error;
   }
   assert.equal(new URL(page.url()).pathname, '/login');
-  assert.match(await page.getByRole('status').first().innerText(), /10 minutes of inactivity/);
+  const dialog = page.getByRole('dialog', { name: 'Automatically signed out' });
+  await dialog.waitFor();
+  assert.match(await dialog.innerText(), /You have been automatically signed out due to inactivity\. Please sign in again\./);
   assert.equal(await page.evaluate(() => localStorage.getItem('trace.access_token')), null);
   assert.equal(await page.evaluate(() => localStorage.getItem('trace.refresh_token')), null);
 }
 
 async function run() {
+  ({ IDLE_TIMEOUT_MS: idleTimeoutMs } = await import(pathToFileURL(path.join(frontend, 'src/lib/idleSession.js')).href));
   const { build } = await import(pathToFileURL(path.join(frontend, 'node_modules/vite/dist/node/index.js')).href);
   const virtualEntry = path.join(frontend, 'session-timeout-harness.jsx').replace(/\\/g, '/');
   const entry = `
@@ -97,6 +107,8 @@ async function run() {
     plugins: [{ name: 'timeout-harness', resolveId(id) { if (id === virtualEntry) return id; }, load(id) { if (id === virtualEntry) return entry; } }],
     build: { write: false, minify: false, rollupOptions: { input: virtualEntry, output: { inlineDynamicImports: true } } } });
   bundle = result.output.find((item) => item.type === 'chunk').code;
+  styles = result.output.filter((item) => item.type === 'asset' && item.fileName.endsWith('.css')).map((item) => item.source).join('\n');
+  fs.mkdirSync(screenshotDirectory, { recursive: true });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${server.address().port}`;
   const browser = await chromium.launch({ channel: 'chrome', headless: true });
@@ -104,23 +116,41 @@ async function run() {
   try {
     {
       const { page, context, state } = await fixture(browser, origin);
-      await page.clock.fastForward(300000);
+      await page.clock.fastForward(idleTimeoutMs / 2);
       await page.evaluate(() => window.testApi.get('/api/background'));
-      await page.clock.fastForward(299999);
+      await page.clock.fastForward(idleTimeoutMs / 2 - 1);
       assert.equal(new URL(page.url()).pathname, '/schools');
       await page.clock.fastForward(1);
       await signedOut(page);
+      const ok = page.getByRole('button', { name: 'OK', exact: true });
+      assert.equal(await ok.evaluate((button) => button === document.activeElement), true, 'modal receives keyboard focus');
+      await page.locator('#email').evaluate((input) => input.focus());
+      assert.equal(await ok.evaluate((button) => button === document.activeElement), true, 'login controls stay inert while the modal is open');
+      await page.screenshot({ path: path.join(screenshotDirectory, 'session-timeout-modal-desktop.png'), animations: 'disabled' });
       assert.equal(state.heartbeats, 0, 'background requests do not count as input');
       await page.reload();
       await signedOut(page);
+      await page.setViewportSize({ width: 390, height: 844 });
+      const bounds = await page.getByRole('dialog').boundingBox();
+      assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= 390, 'modal fits a phone viewport');
+      await page.screenshot({ path: path.join(screenshotDirectory, 'session-timeout-modal-mobile.png'), animations: 'disabled' });
+      await page.getByRole('button', { name: 'OK', exact: true }).click();
+      assert.equal(await page.getByRole('dialog').count(), 0);
+      assert.equal(await page.locator('#email').evaluate((input) => input === document.activeElement), true, 'acknowledgment focuses sign-in');
+      assert.equal(await page.evaluate(() => localStorage.getItem('trace.logout_reason')), null);
+      await page.reload();
+      await page.getByRole('heading', { name: 'Welcome back' }).waitFor();
+      assert.equal(await page.getByRole('dialog').count(), 0, 'acknowledged notice stays dismissed after reload');
       await page.goto(`${origin}/schools`);
-      await signedOut(page);
+      await page.getByRole('heading', { name: 'Welcome back' }).waitFor();
+      assert.equal(new URL(page.url()).pathname, '/login');
+      assert.equal(await page.getByRole('dialog').count(), 0);
       allErrors.push(...state.errors);
       await context.close();
     }
     {
       const { page, context, state } = await fixture(browser, origin);
-      await page.clock.fastForward(540000);
+      await page.clock.fastForward(idleTimeoutMs - 60000);
       await page.bringToFront();
       const heartbeat = page.waitForResponse('**/api/auth/activity');
       await page.keyboard.press('Tab');
@@ -131,7 +161,7 @@ async function run() {
       await page.reload();
       await page.getByRole('heading', { name: 'Schools', exact: true }).waitFor();
       assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('trace.idle_session')).lastActivity), activity, 'reload preserves the idle deadline');
-      await page.clock.fastForward(569999);
+      await page.clock.fastForward(idleTimeoutMs - 30001);
       assert.equal(new URL(page.url()).pathname, '/schools');
       await page.clock.fastForward(1);
       await signedOut(page);
@@ -140,20 +170,23 @@ async function run() {
     }
     {
       const { page, context, state } = await fixture(browser, origin);
-      await page.clock.setSystemTime(new Date(initialTime.getTime() + 601001));
+      await page.clock.setSystemTime(new Date(initialTime.getTime() + idleTimeoutMs + 1001));
       await page.mouse.move(30, 30);
       await signedOut(page);
+      await page.keyboard.press('Escape');
+      assert.equal(await page.getByRole('dialog').count(), 0, 'Escape acknowledges the notice');
+      assert.equal(await page.evaluate(() => localStorage.getItem('trace.logout_reason')), null);
       assert.equal(state.heartbeats, 0, 'first input after sleep cannot revive the session');
       allErrors.push(...state.errors);
       await context.close();
     }
     {
       const { page, context, state } = await fixture(browser, origin);
-      await page.evaluate(() => {
+      await page.evaluate((timeoutMs) => {
         const session = JSON.parse(localStorage.getItem('trace.idle_session'));
-        session.lastActivity = Date.now() - 600001;
+        session.lastActivity = Date.now() - timeoutMs - 1;
         localStorage.setItem('trace.idle_session', JSON.stringify(session));
-      });
+      }, idleTimeoutMs);
       await page.reload();
       await signedOut(page);
       allErrors.push(...state.errors);
@@ -161,7 +194,7 @@ async function run() {
     }
     {
       const { page, context, state } = await fixture(browser, origin);
-      await page.clock.fastForward(540000);
+      await page.clock.fastForward(idleTimeoutMs - 60000);
       const second = await context.newPage();
       await second.goto(`${origin}/schools`);
       await second.getByRole('heading', { name: 'Schools', exact: true }).waitFor();
@@ -172,6 +205,9 @@ async function run() {
       await second.evaluate(() => window.expireTestSession('idle'));
       await signedOut(page);
       await signedOut(second);
+      await second.getByRole('button', { name: 'OK', exact: true }).click();
+      await page.getByRole('dialog').waitFor({ state: 'detached' });
+      assert.equal(await second.getByRole('dialog').count(), 0, 'acknowledgment is shared across tabs');
       allErrors.push(...state.errors);
       await context.close();
     }
@@ -193,6 +229,7 @@ async function run() {
       await refreshStarted;
       await page.evaluate(() => window.expireTestSession('idle'));
       await signedOut(page);
+      await page.getByRole('button', { name: 'OK', exact: true }).click();
       await page.locator('#email').fill('operator@example.com');
       await page.getByLabel('Password', { exact: true }).fill('SyntheticPassword1!');
       await page.getByRole('button', { name: 'Sign in', exact: true }).click();
@@ -203,8 +240,25 @@ async function run() {
       allErrors.push(...state.errors);
       await context.close();
     }
+    {
+      const { page, context, state } = await fixture(browser, origin);
+      await page.locator('.user-button').click();
+      await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+      await page.getByRole('heading', { name: 'Welcome back' }).waitFor();
+      assert.equal(await page.getByRole('dialog').count(), 0, 'manual sign-out does not show an inactivity notice');
+      allErrors.push(...state.errors);
+      await context.close();
+    }
+    {
+      const { page, context, state } = await fixture(browser, origin);
+      await page.evaluate(() => window.expireTestSession('expired'));
+      await page.getByRole('heading', { name: 'Welcome back' }).waitFor();
+      assert.equal(await page.getByRole('dialog').count(), 0, 'other authentication failures do not show an inactivity notice');
+      allErrors.push(...state.errors);
+      await context.close();
+    }
     assert.deepEqual(allErrors, []);
-    process.stdout.write('Passed: idle boundary, background polling, activity renewal, reload, sleep, shared tabs, server rejection, and stale refresh after a new login.\n');
+    process.stdout.write('Passed: inactivity modal, keyboard focus, mobile layout, acknowledgment and reload, shared tabs, manual sign-out, idle boundary, activity renewal, sleep, server rejection, and stale refresh after a new login.\n');
   } finally {
     await browser.close();
     await new Promise((resolve) => server.close(resolve));

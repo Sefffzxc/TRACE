@@ -3,6 +3,7 @@ import { authApi, schoolApi, staffApi } from '../api/endpoints';
 import { expireSession, storedUser, tokens } from '../api/client';
 import { idleSession } from '../lib/idleSession';
 import useIdleSession from '../hooks/useIdleSession';
+import SessionExpiredModal from '../components/common/SessionExpiredModal';
 
 const AuthContext = createContext(null);
 
@@ -63,6 +64,7 @@ export function AuthProvider({ children }) {
     };
     const onStorage = (event) => {
       if ((event.key === 'trace.access_token' || event.key === null) && !tokens.access) onExpired();
+      if (event.key === 'trace.logout_reason') setLogoutReason(idleSession.reason);
     };
     window.addEventListener('trace:session-expired', onExpired);
     window.addEventListener('storage', onStorage);
@@ -110,6 +112,11 @@ export function AuthProvider({ children }) {
     } catch {
       /* Signing out locally matters more than the server acknowledging it. */
     }
+  }, []);
+
+  const dismissLogoutNotice = useCallback(() => {
+    idleSession.setReason(null);
+    setLogoutReason(null);
   }, []);
 
   const updateProfile = useCallback((profile) => {
@@ -199,7 +206,14 @@ export function AuthProvider({ children }) {
     [user, booting, logoutReason, isSuperAdmin, school, schoolReady, loadSchool, signIn, signOut, updateProfile, refreshProfile],
   );
 
-  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+  return (
+    <AuthContext.Provider value={value}>
+      {children}
+      {!booting && !user && logoutReason === 'idle' && (
+        <SessionExpiredModal onDismiss={dismissLogoutNotice} />
+      )}
+    </AuthContext.Provider>
+  );
 }
 
 export function useAuth() {

@@ -86,11 +86,7 @@ export default function LoginPage() {
   return (
     <AuthLayout>
       <h2>Welcome back</h2>
-      <p className="auth-lede" role="status">
-        {logoutReason === 'idle'
-          ? 'You were logged out after 2 minutes of inactivity. Please sign in again.'
-          : 'Sign in to continue.'}
-      </p>
+      <p className="auth-lede">Sign in to continue.</p>
 
       <form className="auth-form" onSubmit={submit} noValidate>
         <ErrorNote message={error} />
@@ -117,7 +113,7 @@ export default function LoginPage() {
                 setEmail(event.target.value);
               }}
               required
-              autoFocus
+              autoFocus={logoutReason !== 'idle'}
             />
           </div>
         </div>
