@@ -1,4 +1,4 @@
-export const IDLE_TIMEOUT_MS = 2 * 60 * 1000;
+export const IDLE_TIMEOUT_MS = 10 * 60 * 1000;
 export const IDLE_SESSION_KEY = 'trace.idle_session';
 const REASON_KEY = 'trace.logout_reason';
 

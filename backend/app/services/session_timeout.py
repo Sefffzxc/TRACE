@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
 
-IDLE_TIMEOUT = timedelta(minutes=2)
+IDLE_TIMEOUT = timedelta(minutes=10)
 
 
 def utcnow() -> datetime:
@@ -25,7 +25,7 @@ def idle_timeout_error() -> HTTPException:
         status_code=401,
         detail={
             "code": "session_idle_timeout",
-            "message": "You were logged out after 2 minutes of inactivity. Please sign in again.",
+            "message": "You were logged out after 10 minutes of inactivity. Please sign in again.",
         },
         headers={"WWW-Authenticate": "Bearer"},
     )
