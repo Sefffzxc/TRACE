@@ -66,7 +66,7 @@ export function expireSession(reason = 'expired') {
 function checkIdleSession() {
   if (tokens.access && idleSession.expired()) {
     expireSession('idle');
-    throw new ApiError('You were logged out after 10 minutes of inactivity. Please sign in again.', 401, null);
+    throw new ApiError('You were logged out after 2 minutes of inactivity. Please sign in again.', 401, null);
   }
 }
 

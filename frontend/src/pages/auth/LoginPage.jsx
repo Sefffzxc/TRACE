@@ -88,7 +88,7 @@ export default function LoginPage() {
       <h2>Welcome back</h2>
       <p className="auth-lede" role="status">
         {logoutReason === 'idle'
-          ? 'You were logged out after 10 minutes of inactivity. Please sign in again.'
+          ? 'You were logged out after 2 minutes of inactivity. Please sign in again.'
           : 'Sign in to continue.'}
       </p>
 
