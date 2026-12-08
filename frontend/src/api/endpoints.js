@@ -81,6 +81,7 @@ export const authApi = {
     ),
 
   logout: () => api.post('/api/auth/logout'),
+  activity: (idleForMs = 0) => api.post('/api/auth/activity', { idle_for_ms: idleForMs }),
   me: () => api.get('/api/auth/me'),
 };
 

@@ -175,7 +175,9 @@ class StaffSession(Base):
     access_token = Column(Text, nullable=False)
     refresh_token = Column(Text, nullable=False, index=True)
     expires_at = Column(DateTime(timezone=True), nullable=False)
-    last_activity = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+    # Only explicit user activity advances this value. Token rotation and
+    # ordinary API polling must not extend an idle session.
+    last_activity = Column(DateTime(timezone=True), default=_utcnow)
     is_active = Column(Boolean, nullable=False, default=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 

@@ -19,6 +19,7 @@
  * this code runs in the visitor's browser, not inside Render's network.
  */
 import { getSchoolYearScope } from '../lib/schoolYearScope';
+import { idleSession } from '../lib/idleSession';
 
 function resolveApiBase(raw) {
   const value = (raw || 'http://localhost:8000').trim().replace(/\/$/, '');
@@ -52,8 +53,22 @@ export const tokens = {
     localStorage.removeItem(STORAGE.access);
     localStorage.removeItem(STORAGE.refresh);
     localStorage.removeItem(STORAGE.user);
+    idleSession.clear();
   },
 };
+
+export function expireSession(reason = 'expired') {
+  idleSession.setReason(reason);
+  tokens.clear();
+  window.dispatchEvent(new CustomEvent('trace:session-expired', { detail: { reason } }));
+}
+
+function checkIdleSession() {
+  if (tokens.access && idleSession.expired()) {
+    expireSession('idle');
+    throw new ApiError('You were logged out after 10 minutes of inactivity. Please sign in again.', 401, null);
+  }
+}
 
 export const storedUser = {
   get() {
@@ -127,17 +142,36 @@ function readDetail(payload, fallback) {
 let refreshing = null;
 
 async function refreshAccessToken() {
+  checkIdleSession();
   if (!tokens.refresh) return false;
+  const sessionId = idleSession.get()?.id;
   // Collapse parallel 401s into a single refresh call.
-  if (!refreshing) {
-    refreshing = (async () => {
+  if (!refreshing || refreshing.sessionId !== sessionId) {
+    const attempt = { sessionId };
+    attempt.promise = (async () => {
+      const refreshAtStart = tokens.refresh;
+      const sessionChanged = () => idleSession.get()?.id !== sessionId;
       try {
         const res = await fetch(`${API_BASE}/api/auth/refresh`, {
           method: 'POST',
-          headers: { Authorization: `Bearer ${tokens.refresh}` },
+          headers: { Authorization: `Bearer ${refreshAtStart}` },
         });
-        if (!res.ok) return false;
+        if (sessionChanged()) return false;
+        // Another tab may already have rotated this shared token pair.
+        if (tokens.refresh !== refreshAtStart) return Boolean(tokens.access) && !idleSession.expired();
+        if (!res.ok) {
+          const error = await res.json().catch(() => null);
+          if (tokens.refresh === refreshAtStart && error?.detail?.code === 'session_idle_timeout') {
+            expireSession('idle');
+          }
+          return false;
+        }
         const data = await res.json();
+        // A response arriving after logout or another sign-in belongs to the
+        // old session and must never restore its credentials.
+        if (sessionChanged()) return false;
+        if (tokens.refresh !== refreshAtStart) return Boolean(tokens.access) && !idleSession.expired();
+        checkIdleSession();
         tokens.save(data.access_token, data.refresh_token);
         if (data.user) storedUser.set(data.user);
         return true;
@@ -146,15 +180,18 @@ async function refreshAccessToken() {
       } finally {
         // Let the next 401 start a fresh attempt.
         setTimeout(() => {
-          refreshing = null;
+          if (refreshing === attempt) refreshing = null;
         }, 0);
       }
     })();
+    refreshing = attempt;
   }
-  return refreshing;
+  return refreshing.promise;
 }
 
 async function request(path, { method = 'GET', body, params, auth = true, raw = false, schoolYearId = getSchoolYearScope() } = {}) {
+  if (auth) checkIdleSession();
+  const sessionAtStart = idleSession.get()?.id;
   const url = new URL(`${API_BASE}${path}`);
   if (params) {
     Object.entries(params).forEach(([key, value]) => {
@@ -165,6 +202,7 @@ async function request(path, { method = 'GET', body, params, auth = true, raw = 
   }
 
   const send = async () => {
+    if (auth) checkIdleSession();
     const headers = {};
     if (auth && tokens.access) headers.Authorization = `Bearer ${tokens.access}`;
     if (auth && schoolYearId != null) headers['X-School-Year-Id'] = String(schoolYearId);
@@ -181,7 +219,8 @@ async function request(path, { method = 'GET', body, params, auth = true, raw = 
   let response;
   try {
     response = await send();
-  } catch {
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
     throw new ApiError(
       'Cannot reach the server. Check that the API is running and try again.',
       0,
@@ -190,16 +229,24 @@ async function request(path, { method = 'GET', body, params, auth = true, raw = 
   }
 
   // One transparent retry after refreshing an expired access token.
-  if (response.status === 401 && auth && tokens.refresh && !path.startsWith('/api/auth/')) {
+  if (auth && response.status === 401 && idleSession.get()?.id === sessionAtStart) {
+    const error = await response.clone().json().catch(() => null);
+    if (error?.detail?.code === 'session_idle_timeout') expireSession('idle');
+  }
+  const canRefresh = !path.startsWith('/api/auth/') || path === '/api/auth/me' || path === '/api/auth/activity';
+  if (response.status === 401 && auth && tokens.refresh && canRefresh && idleSession.get()?.id === sessionAtStart) {
     const ok = await refreshAccessToken();
     if (ok) {
       response = await send();
     } else {
-      tokens.clear();
-      window.dispatchEvent(new CustomEvent('trace:session-expired'));
+      if (idleSession.get()?.id === sessionAtStart) expireSession();
     }
   }
 
+  if (auth && sessionAtStart && idleSession.get()?.id !== sessionAtStart) {
+    throw new ApiError('This session has ended. Please sign in again.', 401, null);
+  }
+  if (auth) checkIdleSession();
   if (response.status === 204) return null;
 
   let data = null;
@@ -210,7 +257,15 @@ async function request(path, { method = 'GET', body, params, auth = true, raw = 
     data = await response.text().catch(() => null);
   }
 
+  if (auth && sessionAtStart && idleSession.get()?.id !== sessionAtStart) {
+    throw new ApiError('This session has ended. Please sign in again.', 401, null);
+  }
+  if (auth) checkIdleSession();
+
   if (!response.ok) {
+    if (auth && response.status === 401 && idleSession.get()?.id === sessionAtStart) {
+      expireSession(data?.detail?.code === 'session_idle_timeout' ? 'idle' : 'expired');
+    }
     if (auth && response.status === 403 && data?.detail?.code === 'password_change_required') {
       window.dispatchEvent(new CustomEvent('trace:password-change-required'));
     }

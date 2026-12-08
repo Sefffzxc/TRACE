@@ -1,12 +1,17 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { authApi, schoolApi, staffApi } from '../api/endpoints';
-import { storedUser, tokens } from '../api/client';
+import { expireSession, storedUser, tokens } from '../api/client';
+import { idleSession } from '../lib/idleSession';
+import useIdleSession from '../hooks/useIdleSession';
 
 const AuthContext = createContext(null);
 
 export function AuthProvider({ children }) {
-  const [user, setUser] = useState(() => storedUser.get());
+  const [user, setUser] = useState(() => tokens.access ? storedUser.get() : null);
   const [booting, setBooting] = useState(() => Boolean(tokens.access));
+  const [logoutReason, setLogoutReason] = useState(() => idleSession.reason);
+
+  useIdleSession(Boolean(user) && !booting);
 
   /* Re-validate the stored session on a cold start, so a token that expired
      while the tab was closed does not show a signed-in shell with no data. */
@@ -17,15 +22,26 @@ export function AuthProvider({ children }) {
       setBooting(false);
       return undefined;
     }
+    // Establish a baseline once for sessions created before idle tracking was
+    // introduced. The API still checks their persisted activity timestamp.
+    if (!idleSession.get()) idleSession.start();
+    if (idleSession.expired()) {
+      expireSession('idle');
+      setLogoutReason('idle');
+      setUser(null);
+      setBooting(false);
+      return undefined;
+    }
+    const sessionAtStart = idleSession.get()?.id;
     (async () => {
       try {
         const fresh = await authApi.me();
-        if (!cancelled && tokens.access === accessAtStart) {
+        if (!cancelled && tokens.access && idleSession.get()?.id === sessionAtStart) {
           setUser(fresh);
           storedUser.set(fresh);
         }
       } catch {
-        if (!cancelled && tokens.access === accessAtStart) {
+        if (!cancelled && idleSession.get()?.id === sessionAtStart) {
           tokens.clear();
           setUser(null);
         }
@@ -43,9 +59,17 @@ export function AuthProvider({ children }) {
     const onExpired = () => {
       setUser(null);
       storedUser.set(null);
+      setLogoutReason(idleSession.reason);
+    };
+    const onStorage = (event) => {
+      if ((event.key === 'trace.access_token' || event.key === null) && !tokens.access) onExpired();
     };
     window.addEventListener('trace:session-expired', onExpired);
-    return () => window.removeEventListener('trace:session-expired', onExpired);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener('trace:session-expired', onExpired);
+      window.removeEventListener('storage', onStorage);
+    };
   }, []);
 
   /* A reset can be issued while this tab is already signed in. The API's
@@ -64,6 +88,8 @@ export function AuthProvider({ children }) {
   }, []);
 
   const signIn = useCallback((tokenResponse) => {
+    idleSession.start();
+    setLogoutReason(null);
     tokens.save(tokenResponse.access_token, tokenResponse.refresh_token);
     const profile = tokenResponse.user;
     storedUser.set(profile);
@@ -72,13 +98,18 @@ export function AuthProvider({ children }) {
   }, []);
 
   const signOut = useCallback(async () => {
+    // Start the revocation request with the existing credentials, then clear
+    // local access immediately even when the network is slow or unavailable.
+    const revocation = authApi.logout();
+    idleSession.setReason(null);
+    tokens.clear();
+    setUser(null);
+    setLogoutReason(null);
     try {
-      await authApi.logout();
+      await revocation;
     } catch {
       /* Signing out locally matters more than the server acknowledging it. */
     }
-    tokens.clear();
-    setUser(null);
   }, []);
 
   const updateProfile = useCallback((profile) => {
@@ -137,6 +168,7 @@ export function AuthProvider({ children }) {
     () => ({
       user,
       booting,
+      logoutReason,
       isSuperAdmin,
       isAdmin: user?.role === 'admin',
       isTeacher: user?.role === 'teacher',
@@ -164,7 +196,7 @@ export function AuthProvider({ children }) {
       updateProfile,
       refreshProfile,
     }),
-    [user, booting, isSuperAdmin, school, schoolReady, loadSchool, signIn, signOut, updateProfile, refreshProfile],
+    [user, booting, logoutReason, isSuperAdmin, school, schoolReady, loadSchool, signIn, signOut, updateProfile, refreshProfile],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

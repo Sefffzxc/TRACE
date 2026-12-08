@@ -10,6 +10,7 @@ import time
 import uuid
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -22,6 +23,7 @@ from app.db.session import get_db
 from app.models.schools import SCHOOL_APPROVED, SCHOOL_PENDING, School
 from app.models.email_corrections import EmailCorrectionChallenge
 from app.models.staff import ROLE_ADMIN, ROLE_SUPER_ADMIN, STATUS_BLOCKED, STATUS_REJECTED, Staff, StaffSession
+from app.services.session_timeout import require_recent_activity
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -89,26 +91,35 @@ async def _staff_from_token(
         raise HTTPException(status_code=401, detail="Malformed token.")
 
     token_column = StaffSession.access_token if expected_type == "access" else StaffSession.refresh_token
-    revoked = select(StaffSession.id).where(
-        StaffSession.staff_id == staff_id, token_column == token,
-        StaffSession.is_active.is_(False),
-    ).exists()
-    active = select(StaffSession.id).where(
-        StaffSession.staff_id == staff_id, token_column == token,
-        StaffSession.is_active.is_(True),
-    ).exists()
     corrected = select(EmailCorrectionChallenge.id).where(
         EmailCorrectionChallenge.staff_id == staff_id,
         EmailCorrectionChallenge.completed_at.is_not(None),
     ).exists()
-    result = await db.execute(select(Staff, revoked, active, corrected).where(Staff.id == staff_id))
+    result = await db.execute(
+        select(Staff, StaffSession, corrected)
+        .outerjoin(StaffSession, (StaffSession.staff_id == Staff.id) & (token_column == token))
+        .where(Staff.id == staff_id)
+        .execution_options(populate_existing=True)
+    )
     row = result.one_or_none()
     if row is None:
         raise HTTPException(status_code=401, detail="Account no longer exists.")
-    staff, has_revoked_session, has_active_session, has_email_correction = row
+    staff, session, has_email_correction = row
     await require_account_access(staff, db)
-    if (has_revoked_session or has_email_correction) and not has_active_session:
+    if session is not None:
+        if not session.is_active:
+            raise HTTPException(status_code=401, detail="This session has ended. Please sign in again.")
+        require_recent_activity(session.last_activity or session.created_at)
+    elif has_email_correction or payload.get("sid"):
         raise HTTPException(status_code=401, detail="This session has ended. Please sign in again.")
+    else:
+        # Older tokens and internal callers have no session identifier. They
+        # receive at most ten minutes from issue time, never a fresh idle window.
+        try:
+            issued_at = datetime.fromtimestamp(float(payload["iat"]), timezone.utc)
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            issued_at = None
+        require_recent_activity(issued_at)
     return staff
 
 
@@ -144,6 +155,7 @@ async def get_current_user(
         ("POST", "/api/staff/me/password"),
         ("POST", "/api/staff/me/required-password"),
         ("POST", "/api/auth/logout"),
+        ("POST", "/api/auth/activity"),
     }
     if staff.requires_password_change and (request.method, request.url.path) not in password_change_routes:
         raise HTTPException(

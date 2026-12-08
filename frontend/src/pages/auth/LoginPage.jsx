@@ -12,7 +12,7 @@ import useRetryAfter from '../../hooks/useRetryAfter';
 export default function LoginPage() {
   const navigate = useNavigate();
   const location = useLocation();
-  const { signIn } = useAuth();
+  const { signIn, logoutReason } = useAuth();
 
   const [email, setEmail] = useState(() => location.state?.email || new URLSearchParams(location.search).get('email') || '');
   const [password, setPassword] = useState('');
@@ -86,7 +86,11 @@ export default function LoginPage() {
   return (
     <AuthLayout>
       <h2>Welcome back</h2>
-      <p className="auth-lede">Sign in to continue.</p>
+      <p className="auth-lede" role="status">
+        {logoutReason === 'idle'
+          ? 'You were logged out after 10 minutes of inactivity. Please sign in again.'
+          : 'Sign in to continue.'}
+      </p>
 
       <form className="auth-form" onSubmit={submit} noValidate>
         <ErrorNote message={error} />

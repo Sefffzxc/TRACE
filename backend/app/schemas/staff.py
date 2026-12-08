@@ -158,6 +158,11 @@ class OTPVerifyRequest(BaseModel):
     device_name: Optional[str] = None
 
 
+class SessionActivityRequest(BaseModel):
+    # Elapsed time avoids depending on the browser's wall-clock timezone/skew.
+    idle_for_ms: int = Field(default=0, ge=0, le=600000)
+
+
 class TokenResponse(BaseModel):
     access_token: Optional[str] = None
     refresh_token: Optional[str] = None

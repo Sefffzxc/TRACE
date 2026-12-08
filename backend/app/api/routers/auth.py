@@ -13,7 +13,7 @@ import math
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -59,6 +59,7 @@ from app.schemas.staff import (
     StaffLoginRequest,
     StaffRegisterRequest,
     StaffResponse,
+    SessionActivityRequest,
     TokenResponse,
     VerifyResetOTPRequest,
 )
@@ -71,6 +72,7 @@ from app.services.email_identity import canonical_email, lock_email_identity
 from app.services.registration_email import check_proof, consume_proof
 from app.services.contact_numbers import ensure_contact_available
 from app.schemas.validation import format_school_name
+from app.services.session_timeout import IDLE_TIMEOUT, idle_timeout_error, require_recent_activity, utcnow
 
 router = APIRouter(tags=["Authentication"])
 
@@ -154,8 +156,10 @@ def _check_login_lock(staff: Staff) -> None:
                             headers={"Retry-After": str(seconds)})
 
 
-def _token_bundle(staff: Staff) -> tuple[str, str, datetime]:
+def _token_bundle(staff: Staff, session_id: uuid.UUID | None = None) -> tuple[str, str, datetime]:
     claims = {"sub": str(staff.id)}
+    if session_id is not None:
+        claims["sid"] = str(session_id)
     if staff.requires_password_change:
         claims["password_change_proof"] = required_password_proof(staff.id, staff.password_hash)
     access = create_access_token({**claims, "role": staff.role})
@@ -167,14 +171,17 @@ def _token_bundle(staff: Staff) -> tuple[str, str, datetime]:
 async def _issue_session(
     db: AsyncSession, staff: Staff, device: StaffDevice
 ) -> TokenResponse:
-    access, refresh, expires = _token_bundle(staff)
+    session_id = uuid.uuid4()
+    access, refresh, expires = _token_bundle(staff, session_id)
     db.add(
         StaffSession(
+            id=session_id,
             staff_id=staff.id,
             device_id=device.id,
             access_token=access,
             refresh_token=refresh,
             expires_at=expires,
+            last_activity=utcnow(),
         )
     )
     staff.last_login_at = _now()
@@ -579,11 +586,13 @@ async def refresh_session(
             .with_for_update().execution_options(populate_existing=True)
         )
     ).scalars().first()
-    access, refresh, expires = _token_bundle(staff)
-    if session is not None:
-        session.access_token = access
-        session.refresh_token = refresh
-        session.expires_at = expires
+    if session is None:
+        raise HTTPException(401, detail="This session has ended. Please sign in again.")
+    require_recent_activity(session.last_activity or session.created_at)
+    access, refresh, expires = _token_bundle(staff, session.id)
+    session.access_token = access
+    session.refresh_token = refresh
+    session.expires_at = expires
     await db.commit()
     return TokenResponse(
         access_token=access,
@@ -592,6 +601,36 @@ async def refresh_session(
         user_id=str(staff.id),
         user=StaffResponse.model_validate(staff),
     )
+
+
+@router.post("/api/auth/activity", status_code=status.HTTP_204_NO_CONTENT)
+async def record_session_activity(
+    request: Request,
+    payload: SessionActivityRequest | None = None,
+    staff: Staff = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Renew a live session after browser input; never revive an expired one."""
+    token = request.headers.get("authorization", "").partition(" ")[2]
+    now = utcnow()
+    activity_at = now - timedelta(milliseconds=payload.idle_for_ms if payload else 0)
+    result = await db.execute(
+        update(StaffSession)
+        .where(
+            StaffSession.staff_id == staff.id,
+            StaffSession.access_token == token,
+            StaffSession.is_active.is_(True),
+            StaffSession.last_activity > now - IDLE_TIMEOUT,
+        )
+        .values(last_activity=case(
+            (StaffSession.last_activity < activity_at, activity_at),
+            else_=StaffSession.last_activity,
+        ))
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount != 1:
+        raise idle_timeout_error()
+    await db.commit()
 
 
 @router.post("/api/auth/logout", status_code=status.HTTP_204_NO_CONTENT)
